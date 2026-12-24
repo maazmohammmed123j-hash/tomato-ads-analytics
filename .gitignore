@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Data: never commit raw or processed source data
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/warehouse/*
+!data/warehouse/.gitkeep
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Generated files
+reports/data_audit.json
+*.duckdb
+*.duckdb.wal
+*.log
+
+# Python environment
+venv/
