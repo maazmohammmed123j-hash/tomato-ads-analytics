@@ -1,7 +1,7 @@
 
 import streamlit as st
-import duckdb
 import pandas as pd
+from pathlib import Path
 
 # =====================================
 # PAGE CONFIGURATION
@@ -16,81 +16,67 @@ st.set_page_config(
 st.title("🍅 Tomato Ads Analytics")
 st.subheader("Is restaurant advertising actually incremental?")
 
-DB_PATH = "data/warehouse/tomato_ads.duckdb"
-
-
-# =====================================
-# DATABASE CONNECTION
-# =====================================
-
-@st.cache_resource
-def get_connection():
-    return duckdb.connect(DB_PATH, read_only=True)
-
-
-def load_data(query):
-    return get_connection().execute(query).df()
-
+st.caption(
+    "Analysis period: 6 April – 4 October 2026 | "
+    "9 Indian cities | Currency: INR"
+)
 
 # =====================================
-# LOAD KPI DATA
+# LOAD CSV DATA
+# =====================================
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data" / "dashboard"
+
+
+@st.cache_data
+def load_csv(filename):
+    path = DATA_DIR / filename
+
+    if not path.exists():
+        raise FileNotFoundError(f"Missing file: {path}")
+
+    return pd.read_csv(path)
+
+
+try:
+    kpi = load_csv("business_kpis.csv").iloc[0]
+    daily = load_csv("daily_gmv.csv")
+    city = load_csv("city_performance.csv")
+
+    daily["order_date"] = pd.to_datetime(daily["order_date"])
+
+except Exception as e:
+    st.error(f"Could not load dashboard data: {e}")
+    st.stop()
+
+# =====================================
+# BUSINESS PERFORMANCE
 # =====================================
 
 st.header("Business Performance")
 
-kpi_query = """
-SELECT
-    (
-        SELECT SUM(items_value_inr)
-        FROM fact_orders
-        WHERE status = 'delivered'
-    ) AS delivered_gmv,
+col1, col2, col3, col4 = st.columns(4)
 
-    (
-        SELECT COUNT(DISTINCT restaurant_id)
-        FROM fact_ad_clicks
-        WHERE is_within_campaign_dates = TRUE
-    ) AS advertisers,
+col1.metric(
+    "Delivered GMV",
+    f"₹{kpi['delivered_gmv']:,.0f}"
+)
 
-    (
-        SELECT SUM(ad_spend_inr)
-        FROM fact_ad_clicks
-        WHERE is_within_campaign_dates = TRUE
-    ) AS ad_spend
-"""
+col2.metric(
+    "Boost Advertisers",
+    f"{int(kpi['advertisers']):,}"
+)
 
-try:
-    kpi = load_data(kpi_query).iloc[0]
+col3.metric(
+    "Valid Ad Spend",
+    f"₹{kpi['ad_spend']:,.0f}"
+)
 
-    delivered_gmv = kpi["delivered_gmv"] or 0
-    advertisers = kpi["advertisers"] or 0
-    ad_spend = kpi["ad_spend"] or 0
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    col1.metric(
-        "Delivered GMV",
-        f"₹{delivered_gmv:,.0f}"
-    )
-
-    col2.metric(
-        "Boost Advertisers",
-        f"{int(advertisers):,}"
-    )
-
-    col3.metric(
-        "Valid Ad Spend",
-        f"₹{ad_spend:,.0f}"
-    )
-
-    col4.metric(
-        "Attributed ROAS",
-        "3.76x"
-    )
-
-except Exception as e:
-    st.error(f"Could not load KPI data: {e}")
-    st.stop()
+col4.metric(
+    "Attributed ROAS",
+    "3.76x"
+)
 
 st.caption(
     "Attributed ROAS is not incremental ROAS. "
@@ -99,24 +85,11 @@ st.caption(
 
 st.divider()
 
-
 # =====================================
 # DAILY GMV TREND
 # =====================================
 
 st.header("1. Daily Delivered GMV")
-
-daily_query = """
-SELECT
-    CAST(order_ts AS DATE) AS order_date,
-    SUM(items_value_inr) AS delivered_gmv
-FROM fact_orders
-WHERE status = 'delivered'
-GROUP BY 1
-ORDER BY 1
-"""
-
-daily = load_data(daily_query)
 
 st.line_chart(
     daily,
@@ -124,25 +97,11 @@ st.line_chart(
     y="delivered_gmv"
 )
 
-
 # =====================================
 # CITY PERFORMANCE
 # =====================================
 
 st.header("2. City-wise Advertising Performance")
-
-city_query = """
-SELECT
-    city,
-    COUNT(*) AS clicks,
-    ROUND(SUM(ad_spend_inr), 2) AS ad_spend
-FROM fact_ad_clicks
-WHERE is_within_campaign_dates = TRUE
-GROUP BY city
-ORDER BY ad_spend DESC
-"""
-
-city = load_data(city_query)
 
 st.bar_chart(
     city,
@@ -155,7 +114,6 @@ st.dataframe(
     width="stretch",
     hide_index=True
 )
-
 
 # =====================================
 # ATTRIBUTION ANALYSIS
@@ -184,6 +142,10 @@ st.dataframe(
     hide_index=True
 )
 
+st.info(
+    "Attributed GMV is sales associated with eligible ad clicks. "
+    "It should not be interpreted as additional sales caused by advertising."
+)
 
 # =====================================
 # INCREMENTALITY ANALYSIS
@@ -213,7 +175,6 @@ st.info(
     """
 )
 
-
 # =====================================
 # ROBUSTNESS CHECK
 # =====================================
@@ -232,7 +193,6 @@ robustness = pd.DataFrame({
         "Mumbai",
         "Pune"
     ],
-
     "DiD Estimate": [
         3431.36,
         3315.05,
@@ -258,9 +218,8 @@ st.dataframe(
     hide_index=True
 )
 
-
 # =====================================
-# FINAL BUSINESS CONCLUSION
+# BUSINESS CONCLUSION
 # =====================================
 
 st.header("6. Business Conclusion")
@@ -281,6 +240,26 @@ st.write(
     """
 )
 
+# =====================================
+# METHODOLOGY AND LIMITATIONS
+# =====================================
+
+st.header("7. Methodology and Limitations")
+
+st.write(
+    """
+    - Analysis period: 6 April – 4 October 2026.
+    - Coverage: 9 Indian cities.
+    - Delivered GMV includes delivered orders.
+    - Advertising spend includes valid campaign-period clicks.
+    - Attributed ROAS uses eligible last-click attribution.
+    - Difference-in-Differences compares early-launch cities
+      with later-launch cities.
+    - Restaurants self-select into advertising.
+    - Only nine city clusters are available.
+    - Results should be interpreted cautiously.
+    """
+)
 
 # =====================================
 # FOOTER

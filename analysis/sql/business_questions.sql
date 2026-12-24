@@ -1,109 +1,74 @@
-
--- ==================================================
+-- ============================================================
 -- TOMATO ADS - STAGE 5: BUSINESS ANALYSIS
+-- 15 Business Questions
+-- Database: DuckDB
+-- ============================================================
+
+
+-- ============================================================
 -- Q1: Total delivered GMV over six months
--- ==================================================
+-- ============================================================
 
 SELECT
     ROUND(SUM(delivered_gmv_inr), 2) AS total_delivered_gmv_inr
-FROM fact_orders;
+FROM fact_orders
+WHERE status = 'delivered';
 
--- ==================================================
+
+-- ============================================================
 -- Q2: Restaurants that ran Boost at least once
--- ==================================================
+-- ============================================================
 
 SELECT
     COUNT(DISTINCT restaurant_id) AS restaurants_with_boost
 FROM dim_campaigns;
 
--- ==================================================
--- Q3: Overall Boost Click-Through Rate (CTR)
--- ==================================================
 
-SELECT
-    SUM(c.click_count) AS total_clicks,
-    i.total_impressions,
-    ROUND(
-        SUM(c.click_count) * 100.0 / i.total_impressions,
-        2
-    ) AS overall_ctr_percentage
-FROM (
-    SELECT COUNT(*) AS click_count
+-- ============================================================
+-- Q3: Overall Boost Click-Through Rate (CTR)
+-- CTR = Valid clicks / Valid impressions * 100
+-- ============================================================
+
+WITH click_totals AS (
+    SELECT COUNT(*) AS total_valid_clicks
     FROM fact_ad_clicks
     WHERE is_within_campaign_dates = TRUE
-) c
-CROSS JOIN (
-    SELECT SUM(impressions) AS total_impressions
+),
+impression_totals AS (
+    SELECT SUM(impressions) AS total_valid_impressions
     FROM fact_ad_impressions
     WHERE is_within_campaign_dates = TRUE
-) i
-GROUP BY i.total_impressions;
-
--- ==================================================
--- Q3: Overall Boost Click-Through Rate (CTR)
--- ==================================================
-
+)
 SELECT
-    SUM(c.click_count) AS total_clicks,
-    i.total_impressions,
+    c.total_valid_clicks,
+    i.total_valid_impressions,
     ROUND(
-        SUM(c.click_count) * 100.0 / i.total_impressions,
+        c.total_valid_clicks * 100.0
+        / NULLIF(i.total_valid_impressions, 0),
         2
     ) AS overall_ctr_percentage
-FROM (
-    SELECT COUNT(*) AS click_count
-    FROM fact_ad_clicks
-    WHERE is_within_campaign_dates = TRUE
-) c
-CROSS JOIN (
-    SELECT SUM(impressions) AS total_impressions
-    FROM fact_ad_impressions
-    WHERE is_within_campaign_dates = TRUE
-) i
-GROUP BY i.total_impressions;
+FROM click_totals c
+CROSS JOIN impression_totals i;
 
--- ==================================================
--- Q3: Overall Boost Click-Through Rate (CTR)
--- ==================================================
 
-SELECT
-    (SELECT COUNT(*)
-     FROM fact_ad_clicks
-     WHERE is_within_campaign_dates = TRUE
-    ) AS total_valid_clicks,
+-- ============================================================
+-- Q4: Percentage of valid Boost clicks that led to a
+-- delivered order within 7 days
+-- A click is counted once if it has at least one matching order.
+-- ============================================================
 
-    (SELECT SUM(impressions)
-     FROM fact_ad_impressions
-     WHERE is_within_campaign_dates = TRUE
-    ) AS total_valid_impressions,
-
-    ROUND(
-        (SELECT COUNT(*) * 100.0
-         FROM fact_ad_clicks
-         WHERE is_within_campaign_dates = TRUE)
-        /
-        (SELECT SUM(impressions)
-         FROM fact_ad_impressions
-         WHERE is_within_campaign_dates = TRUE),
-        2
-    ) AS overall_ctr_percentage;
-
--- ==================================================
--- Q4: Percentage of valid Boost clicks that led
--- to an attributed delivered order (7-day last-click)
--- ==================================================
-
-WITH attributed_orders AS (
-    SELECT DISTINCT o.order_id
-    FROM fact_orders o
-    INNER JOIN fact_ad_clicks c
-        ON o.customer_id = c.customer_id
-       AND o.restaurant_id = c.restaurant_id
-       AND o.order_date BETWEEN CAST(c.click_ts AS DATE)
-                            AND CAST(c.click_ts AS DATE) + INTERVAL 7 DAY
-    WHERE o.status = 'delivered'
-      AND o.customer_id IS NOT NULL
-      AND c.is_within_campaign_dates = TRUE
+WITH converted_clicks AS (
+    SELECT DISTINCT
+        c.click_id
+    FROM fact_ad_clicks c
+    JOIN fact_orders o
+        ON c.customer_id = o.customer_id
+       AND c.restaurant_id = o.restaurant_id
+       AND o.order_ts > c.click_ts
+       AND o.order_ts <= c.click_ts + INTERVAL 7 DAY
+    WHERE c.is_within_campaign_dates = TRUE
+      AND c.customer_id IS NOT NULL
+      AND o.status = 'delivered'
 ),
 click_totals AS (
     SELECT COUNT(*) AS total_valid_clicks
@@ -111,63 +76,85 @@ click_totals AS (
     WHERE is_within_campaign_dates = TRUE
 )
 SELECT
-    click_totals.total_valid_clicks,
-    COUNT(attributed_orders.order_id) AS attributed_delivered_orders,
+    t.total_valid_clicks,
+    COUNT(DISTINCT c.click_id) AS converted_clicks,
     ROUND(
-        COUNT(attributed_orders.order_id) * 100.0
-        / click_totals.total_valid_clicks,
+        COUNT(DISTINCT c.click_id) * 100.0
+        / NULLIF(t.total_valid_clicks, 0),
         2
     ) AS click_to_order_percentage
-FROM click_totals
-LEFT JOIN attributed_orders ON TRUE
-GROUP BY click_totals.total_valid_clicks;
+FROM click_totals t
+LEFT JOIN converted_clicks c ON TRUE
+GROUP BY t.total_valid_clicks;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q5: Total valid Boost advertising spend
--- ==================================================
+-- ============================================================
 
 SELECT
-    ROUND(SUM(ad_spend_inr), 2) AS total_ad_spend_inr
+    ROUND(SUM(ad_spend_inr), 2) AS total_valid_ad_spend_inr
 FROM fact_ad_clicks
 WHERE is_within_campaign_dates = TRUE;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q6: Preliminary Boost ROAS
--- ==================================================
+-- Uses last eligible click within the 7-day attribution window.
+-- ROAS = Attributed delivered GMV / Valid ad spend.
+-- This is attributed ROAS, NOT incremental ROAS.
+-- ============================================================
 
-WITH attributed_orders AS (
-    SELECT DISTINCT o.order_id, o.delivered_gmv_inr
+WITH candidate_attributions AS (
+    SELECT
+        o.order_id,
+        o.delivered_gmv_inr,
+        c.click_id,
+        c.click_ts,
+        ROW_NUMBER() OVER (
+            PARTITION BY o.order_id
+            ORDER BY c.click_ts DESC, c.click_id DESC
+        ) AS attribution_rank
     FROM fact_orders o
     JOIN fact_ad_clicks c
-      ON o.customer_id = c.customer_id
-     AND o.restaurant_id = c.restaurant_id
-     AND o.order_date BETWEEN CAST(c.click_ts AS DATE)
-                          AND CAST(c.click_ts AS DATE) + INTERVAL 7 DAY
+        ON o.customer_id = c.customer_id
+       AND o.restaurant_id = c.restaurant_id
+       AND c.click_ts < o.order_ts
+       AND o.order_ts <= c.click_ts + INTERVAL 7 DAY
     WHERE o.status = 'delivered'
       AND o.customer_id IS NOT NULL
       AND c.is_within_campaign_dates = TRUE
-)
-SELECT
-    ROUND(SUM(a.delivered_gmv_inr), 2) AS attributed_gmv_inr,
-    ROUND(s.ad_spend_inr, 2) AS ad_spend_inr,
-    ROUND(SUM(a.delivered_gmv_inr) / s.ad_spend_inr, 2) AS preliminary_roas
-FROM attributed_orders a
-CROSS JOIN (
-    SELECT SUM(ad_spend_inr) AS ad_spend_inr
+),
+attributed_orders AS (
+    SELECT
+        order_id,
+        delivered_gmv_inr
+    FROM candidate_attributions
+    WHERE attribution_rank = 1
+),
+ad_spend AS (
+    SELECT SUM(ad_spend_inr) AS total_ad_spend_inr
     FROM fact_ad_clicks
     WHERE is_within_campaign_dates = TRUE
-) s
-GROUP BY s.ad_spend_inr;
+)
+SELECT
+    ROUND(COALESCE(SUM(a.delivered_gmv_inr), 0), 2)
+        AS attributed_gmv_inr,
+    ROUND(s.total_ad_spend_inr, 2)
+        AS total_ad_spend_inr,
+    ROUND(
+        COALESCE(SUM(a.delivered_gmv_inr), 0)
+        / NULLIF(s.total_ad_spend_inr, 0),
+        2
+    ) AS attributed_roas
+FROM attributed_orders a
+CROSS JOIN ad_spend s
+GROUP BY s.total_ad_spend_inr;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q7: City with the highest Boost CTR
--- ==================================================
+-- ============================================================
 
 WITH clicks AS (
     SELECT
@@ -190,72 +177,76 @@ SELECT
     c.total_clicks,
     i.total_impressions,
     ROUND(
-        c.total_clicks * 100.0 / i.total_impressions,
+        c.total_clicks * 100.0
+        / NULLIF(i.total_impressions, 0),
         2
     ) AS ctr_percentage
 FROM clicks c
 JOIN impressions i
     ON c.city = i.city
-ORDER BY ctr_percentage DESC;
+ORDER BY ctr_percentage DESC
+LIMIT 1;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q8: Cuisine with the highest click-to-order rate
--- ==================================================
+-- A converted click has at least one delivered order
+-- at the same restaurant within 7 days.
+-- ============================================================
 
-WITH attributed_orders AS (
+WITH converted_clicks AS (
     SELECT DISTINCT
-        o.order_id,
-        o.restaurant_id
-    FROM fact_orders o
-    JOIN fact_ad_clicks c
-      ON o.customer_id = c.customer_id
-     AND o.restaurant_id = c.restaurant_id
-     AND o.order_date BETWEEN CAST(c.click_ts AS DATE)
-                          AND CAST(c.click_ts AS DATE) + INTERVAL 7 DAY
-    WHERE o.status = 'delivered'
-      AND o.customer_id IS NOT NULL
-      AND c.is_within_campaign_dates = TRUE
-),
-cuisine_orders AS (
-    SELECT
-        r.cuisine,
-        COUNT(DISTINCT a.order_id) AS delivered_orders
-    FROM attributed_orders a
-    JOIN dim_restaurants r
-      ON a.restaurant_id = r.restaurant_id
-    GROUP BY r.cuisine
+        c.click_id,
+        c.restaurant_id
+    FROM fact_ad_clicks c
+    JOIN fact_orders o
+        ON c.customer_id = o.customer_id
+       AND c.restaurant_id = o.restaurant_id
+       AND o.order_ts > c.click_ts
+       AND o.order_ts <= c.click_ts + INTERVAL 7 DAY
+    WHERE c.is_within_campaign_dates = TRUE
+      AND c.customer_id IS NOT NULL
+      AND o.status = 'delivered'
 ),
 cuisine_clicks AS (
     SELECT
         r.cuisine,
-        COUNT(*) AS total_clicks
+        COUNT(DISTINCT c.click_id) AS total_clicks
     FROM fact_ad_clicks c
     JOIN dim_restaurants r
-      ON c.restaurant_id = r.restaurant_id
+        ON c.restaurant_id = r.restaurant_id
     WHERE c.is_within_campaign_dates = TRUE
+    GROUP BY r.cuisine
+),
+cuisine_conversions AS (
+    SELECT
+        r.cuisine,
+        COUNT(DISTINCT cc.click_id) AS converted_clicks
+    FROM converted_clicks cc
+    JOIN dim_restaurants r
+        ON cc.restaurant_id = r.restaurant_id
     GROUP BY r.cuisine
 )
 SELECT
     c.cuisine,
     c.total_clicks,
-    COALESCE(o.delivered_orders, 0) AS delivered_orders,
+    COALESCE(v.converted_clicks, 0) AS converted_clicks,
     ROUND(
-        COALESCE(o.delivered_orders, 0) * 100.0
-        / c.total_clicks,
+        COALESCE(v.converted_clicks, 0) * 100.0
+        / NULLIF(c.total_clicks, 0),
         2
     ) AS conversion_percentage
 FROM cuisine_clicks c
-LEFT JOIN cuisine_orders o
-    ON c.cuisine = o.cuisine
+LEFT JOIN cuisine_conversions v
+    ON c.cuisine = v.cuisine
 ORDER BY conversion_percentage DESC;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q9: Average Order Value before and after Boost
--- ==================================================
+-- Includes restaurants that ran Boost.
+-- Descriptive comparison, not a causal estimate.
+-- ============================================================
 
 WITH restaurant_launch AS (
     SELECT
@@ -280,16 +271,17 @@ order_groups AS (
 SELECT
     period,
     COUNT(*) AS delivered_orders,
-    ROUND(AVG(delivered_gmv_inr), 2) AS average_order_value_inr
+    ROUND(AVG(delivered_gmv_inr), 2)
+        AS average_order_value_inr
 FROM order_groups
 GROUP BY period
 ORDER BY period;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q10: Lowest GMV week in Kolkata
--- ==================================================
+-- Compares the lowest-GMV week with the previous available week.
+-- ============================================================
 
 WITH weekly_gmv AS (
     SELECT
@@ -314,11 +306,12 @@ SELECT
     ROUND(weekly_gmv_inr, 2) AS weekly_gmv_inr,
     ROUND(previous_week_gmv, 2) AS previous_week_gmv,
     ROUND(
-        previous_week_gmv - weekly_gmv_inr, 2
+        previous_week_gmv - weekly_gmv_inr,
+        2
     ) AS fall_in_gmv_inr,
     ROUND(
-        (previous_week_gmv - weekly_gmv_inr)
-        * 100.0 / NULLIF(previous_week_gmv, 0),
+        (previous_week_gmv - weekly_gmv_inr) * 100.0
+        / NULLIF(previous_week_gmv, 0),
         2
     ) AS fall_percentage
 FROM comparison
@@ -326,39 +319,52 @@ ORDER BY weekly_gmv_inr ASC
 LIMIT 1;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q11: Cancelled and payment-failed order percentage
--- ==================================================
+-- ============================================================
 
 SELECT
     COUNT(*) AS total_orders,
 
-    SUM(CASE WHEN status = 'cancelled'
-        THEN 1 ELSE 0 END) AS cancelled_orders,
-
-    SUM(CASE WHEN status = 'payment_failed'
-        THEN 1 ELSE 0 END) AS payment_failed_orders,
+    SUM(
+        CASE WHEN status = 'cancelled'
+        THEN 1 ELSE 0 END
+    ) AS cancelled_orders,
 
     ROUND(
-        SUM(CASE WHEN status IN ('cancelled', 'payment_failed')
-            THEN 1 ELSE 0 END) * 100.0 / COUNT(*),
+        SUM(
+            CASE WHEN status = 'cancelled'
+            THEN 1 ELSE 0 END
+        ) * 100.0 / NULLIF(COUNT(*), 0),
         2
-    ) AS failed_order_percentage
+    ) AS cancelled_percentage,
+
+    SUM(
+        CASE WHEN status = 'payment_failed'
+        THEN 1 ELSE 0 END
+    ) AS payment_failed_orders,
+
+    ROUND(
+        SUM(
+            CASE WHEN status = 'payment_failed'
+            THEN 1 ELSE 0 END
+        ) * 100.0 / NULLIF(COUNT(*), 0),
+        2
+    ) AS payment_failed_percentage
 
 FROM fact_orders;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q12: Highest-spending restaurant
--- ==================================================
+-- ============================================================
 
 SELECT
     r.restaurant_id,
     r.restaurant_name,
     r.city,
-    ROUND(SUM(c.ad_spend_inr), 2) AS total_ad_spend_inr
+    ROUND(SUM(c.ad_spend_inr), 2)
+        AS total_ad_spend_inr
 FROM fact_ad_clicks c
 JOIN dim_restaurants r
     ON c.restaurant_id = r.restaurant_id
@@ -371,10 +377,10 @@ ORDER BY total_ad_spend_inr DESC
 LIMIT 1;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q13: Share of ad spend from top 10% advertisers
--- ==================================================
+-- Advertisers are restaurants with valid ad clicks.
+-- ============================================================
 
 WITH restaurant_spend AS (
     SELECT
@@ -396,66 +402,84 @@ ranked_spend AS (
 )
 SELECT
     MAX(advertiser_count) AS total_advertisers,
-    CEIL(MAX(advertiser_count) * 0.10) AS top_10_percent_count,
-    ROUND(SUM(
-        CASE
-            WHEN spend_rank <= CEIL(advertiser_count * 0.10)
-            THEN total_spend
-            ELSE 0
-        END
-    ), 2) AS top_10_percent_spend_inr,
-    ROUND(SUM(total_spend), 2) AS total_ad_spend_inr,
+    CEIL(MAX(advertiser_count) * 0.10)
+        AS top_10_percent_count,
     ROUND(
-        SUM(CASE
-            WHEN spend_rank <= CEIL(advertiser_count * 0.10)
-            THEN total_spend
-            ELSE 0
-        END) * 100.0 / SUM(total_spend),
+        SUM(
+            CASE
+                WHEN spend_rank <= CEIL(advertiser_count * 0.10)
+                THEN total_spend
+                ELSE 0
+            END
+        ),
+        2
+    ) AS top_10_percent_spend_inr,
+    ROUND(SUM(total_spend), 2)
+        AS total_ad_spend_inr,
+    ROUND(
+        SUM(
+            CASE
+                WHEN spend_rank <= CEIL(advertiser_count * 0.10)
+                THEN total_spend
+                ELSE 0
+            END
+        ) * 100.0 / NULLIF(SUM(total_spend), 0),
         2
     ) AS top_10_percent_spend_share
 FROM ranked_spend;
 
 
-
--- ==================================================
+-- ============================================================
 -- Q14: All-India GMV change Week 21 vs Week 20
--- ==================================================
+-- Uses the week numbers in dim_date.
+-- ============================================================
 
 WITH weekly_gmv AS (
     SELECT
-        week_number,
-        SUM(delivered_gmv_inr) AS weekly_gmv
+        d.week_number,
+        SUM(o.delivered_gmv_inr) AS weekly_gmv
     FROM fact_orders o
     JOIN dim_date d
         ON o.order_date = d.full_date
-    GROUP BY week_number
+    WHERE o.status = 'delivered'
+    GROUP BY d.week_number
 )
 SELECT
-    ROUND(MAX(CASE WHEN week_number = 21
-        THEN weekly_gmv END), 2) AS week_21_gmv_inr,
-    ROUND(MAX(CASE WHEN week_number = 20
-        THEN weekly_gmv END), 2) AS week_20_gmv_inr,
+    ROUND(
+        MAX(CASE WHEN week_number = 21 THEN weekly_gmv END),
+        2
+    ) AS week_21_gmv_inr,
+
+    ROUND(
+        MAX(CASE WHEN week_number = 20 THEN weekly_gmv END),
+        2
+    ) AS week_20_gmv_inr,
+
     ROUND(
         MAX(CASE WHEN week_number = 21 THEN weekly_gmv END)
         - MAX(CASE WHEN week_number = 20 THEN weekly_gmv END),
         2
     ) AS gmv_change_inr,
+
     ROUND(
         (
             MAX(CASE WHEN week_number = 21 THEN weekly_gmv END)
             - MAX(CASE WHEN week_number = 20 THEN weekly_gmv END)
         ) * 100.0
-        / NULLIF(MAX(CASE WHEN week_number = 20 THEN weekly_gmv END), 0),
+        / NULLIF(
+            MAX(CASE WHEN week_number = 20 THEN weekly_gmv END),
+            0
+        ),
         2
     ) AS gmv_change_percentage
 FROM weekly_gmv
 WHERE week_number IN (20, 21);
 
 
-
--- ==================================================
--- Q15: Customers who clicked and then ordered
--- ==================================================
+-- ============================================================
+-- Q15: Distinct customers who clicked and then ordered
+-- Same customer, same restaurant, delivered order within 7 days.
+-- ============================================================
 
 WITH attributed_customers AS (
     SELECT DISTINCT
@@ -464,15 +488,19 @@ WITH attributed_customers AS (
     FROM fact_ad_clicks c
     JOIN fact_orders o
         ON c.customer_id = o.customer_id
-        AND c.restaurant_id = o.restaurant_id
-        AND o.order_date BETWEEN c.click_date
-                             AND c.click_date + INTERVAL '7 days'
-    WHERE
-        c.is_within_campaign_dates = TRUE
-        AND o.status = 'delivered'
-        AND c.customer_id IS NOT NULL
+       AND c.restaurant_id = o.restaurant_id
+       AND o.order_ts > c.click_ts
+       AND o.order_ts <= c.click_ts + INTERVAL 7 DAY
+    WHERE c.is_within_campaign_dates = TRUE
+      AND o.status = 'delivered'
+      AND c.customer_id IS NOT NULL
 )
 SELECT
     COUNT(DISTINCT customer_id)
         AS distinct_customers_who_clicked_and_ordered
 FROM attributed_customers;
+
+
+-- ============================================================
+-- END OF STAGE 5 BUSINESS ANALYSIS
+-- ============================================================

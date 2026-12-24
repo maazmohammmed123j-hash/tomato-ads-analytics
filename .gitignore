@@ -26,3 +26,6 @@ reports/data_audit.json
 
 # Python environment
 venv/
+# Streamlit agent skills (environment-specific symlinks)
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit
