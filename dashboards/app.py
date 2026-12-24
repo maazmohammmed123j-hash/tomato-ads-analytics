@@ -1,7 +1,8 @@
 
 import streamlit as st
 import pandas as pd
-from pathlib import Path
+import altair as alt
+from pathlib import Path 
 
 # =====================================
 # PAGE CONFIGURATION
@@ -91,61 +92,40 @@ st.divider()
 
 st.header("1. Daily Delivered GMV")
 
-st.line_chart(
-    daily,
-    x="order_date",
-    y="delivered_gmv"
+# Keep only dates within the project period
+daily = daily[
+    daily["order_date"].between(
+        pd.Timestamp("2026-04-06"),
+        pd.Timestamp("2026-10-04")
+    )
+].sort_values("order_date")
+
+# Display chart with fixed date-axis limits
+gmv_chart = (
+    alt.Chart(daily)
+    .mark_line()
+    .encode(
+        x=alt.X(
+            "order_date:T",
+            title="Date",
+            scale=alt.Scale(
+                domain=[
+                    pd.Timestamp("2026-04-06").to_pydatetime(),
+                    pd.Timestamp("2026-10-04").to_pydatetime()
+                ]
+            )
+        ),
+        y=alt.Y(
+            "delivered_gmv:Q",
+            title="Delivered GMV (INR)"
+        ),
+        tooltip=["order_date:T", "delivered_gmv:Q"]
+    )
+    .properties(height=350)
 )
 
-# =====================================
-# CITY PERFORMANCE
-# =====================================
+st.altair_chart(gmv_chart, width="stretch")
 
-st.header("2. City-wise Advertising Performance")
-
-st.bar_chart(
-    city,
-    x="city",
-    y="ad_spend"
-)
-
-st.dataframe(
-    city,
-    width="stretch",
-    hide_index=True
-)
-
-# =====================================
-# ATTRIBUTION ANALYSIS
-# =====================================
-
-st.header("3. Advertising Attribution")
-
-attribution = pd.DataFrame({
-    "Metric": [
-        "Attributed delivered orders",
-        "Attributed GMV",
-        "Valid advertising spend",
-        "Attributed ROAS"
-    ],
-    "Value": [
-        "50,726",
-        "₹29,247,342",
-        "₹7,770,833.48",
-        "3.76x"
-    ]
-})
-
-st.dataframe(
-    attribution,
-    width="stretch",
-    hide_index=True
-)
-
-st.info(
-    "Attributed GMV is sales associated with eligible ad clicks. "
-    "It should not be interpreted as additional sales caused by advertising."
-)
 
 # =====================================
 # INCREMENTALITY ANALYSIS
